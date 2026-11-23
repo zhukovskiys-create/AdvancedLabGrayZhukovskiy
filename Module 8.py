@@ -66,19 +66,28 @@ from serial.tools import list_ports
 UPDATE_INTERVAL_MS = 50
 ARDUINO_REPORT_INTERVAL_S = 5.0
 MAX_TEC_VOLTAGE_V = 12.0
+MAX_SCHEDULE_STEPS = 8
+MAX_SCHEDULE_DURATION_S = 86400
+MAX_DIAGNOSTIC_OMEGA_RAD_S = 2.0 * math.pi
 MEASURED_COOLING_INTERCEPT_C = 20.8
 MEASURED_COOLING_SLOPE_C_PER_PWM = 0.1164
 MEASURED_HEATING_INTERCEPT_C = 22.5
 MEASURED_HEATING_SLOPE_C_PER_PWM = 0.6160
-# Lookup knots sampled from the measured steady-state best-fit curves. Cooling
-# PWM is signed and negative; separate branches preserve the measured offsets.
-MEASURED_COOLING_CURVE = tuple(
-    (MEASURED_COOLING_INTERCEPT_C + MEASURED_COOLING_SLOPE_C_PER_PWM * pwm, pwm)
-    for pwm in (-255.0, -192.0, -128.0, -64.0, 0.0)
+# Measured scan knots; cooling PWM is signed and negative. Keep the two
+# zero-PWM temperatures separate because the measured branches have offsets.
+MEASURED_COOLING_CURVE = (
+    (10.0, -90.0),
+    (12.9, -67.0),
+    (16.0, -45.0),
+    (18.8, -22.0),
+    (20.2, 0.0),
 )
-MEASURED_HEATING_CURVE = tuple(
-    (MEASURED_HEATING_INTERCEPT_C + MEASURED_HEATING_SLOPE_C_PER_PWM * pwm, pwm)
-    for pwm in (0.0, 64.0, 128.0, 192.0, 255.0)
+MEASURED_HEATING_CURVE = (
+    (22.3, 0.0),
+    (28.6, 10.0),
+    (34.9, 20.0),
+    (41.2, 30.0),
+    (46.9, 40.0),
 )
 
 
@@ -97,9 +106,12 @@ class ModelConfig:
     heat_loss_w_per_c: float = 1.1366865586814436
     tec_power_w_per_pwm: float = 0.261437908496732
     heating_to_cooling_ratio: float = 2.0
-    measured_cooling_chi_c_per_pwm: float = 0.23
-    measured_heating_chi_c_per_pwm: float = 0.46
+    measured_cooling_chi_c_per_pwm: float = 0.1164
+    measured_heating_chi_c_per_pwm: float = 0.6160
     measured_tau_s: float = 80.0
+    diagnostic_ua_pwm: float = 0.0
+    diagnostic_ub_pwm: float = 100.0
+    diagnostic_omega_rad_s: float = 1.0
     tec_voltage_v: float = 12.0
     tec_resistance_ohm: float = 1.50
     open_loop_pwm: float = 100.0
@@ -225,49 +237,183 @@ class ArduinoTelemetry:
     raw_command_pwm: float
     cooling_ratio: float
     applied_signed_pwm: int
+    segment_duration_ms: int = 0
+    diagnostic_ua_pwm: float = 0.0
+    diagnostic_ub_pwm: float = 0.0
+    diagnostic_omega_rad_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class ArduinoScheduleStep:
+    duration_s: int
+    mean_c: float
+    amplitude_c: float
+    period_s: float
+
+
+def serialize_arduino_schedule(
+    steps: list[ArduinoScheduleStep],
+) -> str:
+    if not 1 <= len(steps) <= MAX_SCHEDULE_STEPS:
+        raise ValueError(
+            f"A schedule must contain between 1 and {MAX_SCHEDULE_STEPS} steps."
+        )
+    fields = ["SCHEDULE", str(len(steps))]
+    for step in steps:
+        if not 1 <= step.duration_s <= MAX_SCHEDULE_DURATION_S:
+            raise ValueError("Schedule duration is outside the Arduino limits.")
+        if (
+            not all(
+                math.isfinite(value)
+                for value in (step.mean_c, step.amplitude_c, step.period_s)
+            )
+            or step.amplitude_c < 0.0
+            or step.amplitude_c > 30.0
+            or step.period_s < 0.1
+            or step.period_s > MAX_SCHEDULE_DURATION_S
+            or (
+                step.mean_c - step.amplitude_c < 10.0
+                and not math.isclose(
+                    step.mean_c - step.amplitude_c, 10.0, abs_tol=1e-9
+                )
+            )
+            or (
+                step.mean_c + step.amplitude_c > 46.9
+                and not math.isclose(
+                    step.mean_c + step.amplitude_c, 46.9, abs_tol=1e-9
+                )
+            )
+        ):
+            raise ValueError("Schedule step parameters are outside the allowed range.")
+        fields.extend(
+            (
+                str(step.duration_s * 1000),
+                f"{step.mean_c:.4f}",
+                f"{step.amplitude_c:.4f}",
+                f"{step.period_s:.4f}",
+            )
+        )
+    return ",".join(fields)
 
 
 def parse_arduino_data_line(line: str) -> ArduinoTelemetry | None:
-    """Parse one documented hardware telemetry CSV row."""
+    """Parse telemetry rows from current and legacy Arduino firmware."""
 
     line = line.strip()
-    if line == (
-        "DATA,elapsed_ms,operating_state,control_mode,schedule_step,"
-        "setpoint_center_C,sinusoid_amplitude_C,sinusoid_period_s,setpoint_C,"
-        "feedforward_pwm,tec_C,rod1_C,rod2_C,rod3_C,rod4_C,rod5_C,"
-        "raw_controller_pwm,cooling_compensation_ratio,applied_signed_pwm"
-    ):
+    if line in {
+        (
+            "DATA,elapsed_ms,operating_state,control_mode,run_segment,"
+            "segment_duration_ms,segment_mean_C,segment_amplitude_C,"
+            "segment_period_s,setpoint_C,feedforward_pwm,tec_C,rod1_C,rod2_C,"
+            "rod3_C,rod4_C,rod5_C,raw_controller_pwm,"
+            "cooling_compensation_ratio,applied_signed_pwm,diagnostic_ua_pwm,"
+            "diagnostic_ub_pwm,diagnostic_omega_rad_s"
+        ),
+        (
+            "DATA,elapsed_ms,operating_state,control_mode,schedule_step,"
+            "setpoint_center_C,sinusoid_amplitude_C,sinusoid_period_s,setpoint_C,"
+            "feedforward_pwm,tec_C,rod1_C,rod2_C,rod3_C,rod4_C,rod5_C,"
+            "raw_controller_pwm,cooling_compensation_ratio,applied_signed_pwm"
+        ),
+    }:
         return None
     fields = line.split(",")
     if not fields or fields[0] != "DATA":
         return None
-    if len(fields) != 19:
-        raise ValueError(f"Expected 19 DATA fields, received {len(fields)}.")
+    if len(fields) not in {19, 23}:
+        raise ValueError(f"Expected 19 or 23 DATA fields, received {len(fields)}.")
 
+    numeric_indices = (
+        (1,) + tuple(range(4, 23)) if len(fields) == 23
+        else (1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+    )
     try:
-        numeric = [float(fields[index]) for index in (
-            1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
-        )]
+        numeric = {index: float(fields[index]) for index in numeric_indices}
     except ValueError as error:
         raise ValueError("DATA row contains a non-numeric field.") from error
-    if not all(math.isfinite(value) for value in numeric):
+    if not all(math.isfinite(value) for value in numeric.values()):
         raise ValueError("DATA row contains a non-finite field.")
-    (
-        elapsed_ms, schedule_step, center, amplitude, period, setpoint,
-        feedforward, tec_c, *remaining
-    ) = numeric
-    rods = tuple(remaining[:5])
-    raw_command, cooling_ratio, applied_pwm = remaining[5:]
-    valid_modes = {"open_loop", "feedforward", "p", "pi"}
+
+    if len(fields) == 19:
+        elapsed_ms = numeric[1]
+        schedule_step = numeric[4]
+        segment_duration_ms = 0
+        center = numeric[5]
+        amplitude = numeric[6]
+        period = numeric[7]
+        setpoint = numeric[8]
+        feedforward = numeric[9]
+        tec_c = numeric[10]
+        rods = tuple(numeric[index] for index in range(11, 16))
+        raw_command = numeric[16]
+        cooling_ratio = numeric[17]
+        applied_pwm = numeric[18]
+        diagnostic_ua = diagnostic_ub = diagnostic_omega = 0.0
+        valid_states = {"RUNNING", "PAUSED", "SHUTDOWN"}
+        valid_modes = {"open_loop", "feedforward", "p", "pi"}
+        schedule_valid = schedule_step >= 0 and schedule_step.is_integer()
+        period_valid = period > 0.0
+    else:
+        elapsed_ms = numeric[1]
+        schedule_step = numeric[4]
+        segment_duration = numeric[5]
+        center = numeric[6]
+        amplitude = numeric[7]
+        period = numeric[8]
+        setpoint = numeric[9]
+        feedforward = numeric[10]
+        tec_c = numeric[11]
+        rods = tuple(numeric[index] for index in range(12, 17))
+        raw_command = numeric[17]
+        cooling_ratio = numeric[18]
+        applied_pwm = numeric[19]
+        diagnostic_ua = numeric[20]
+        diagnostic_ub = numeric[21]
+        diagnostic_omega = numeric[22]
+        valid_states = {"RUNNING", "PAUSED", "COMPLETE", "SHUTDOWN"}
+        valid_modes = {
+            "open_loop", "feedforward", "p", "pi", "raw_sine",
+            "raw_offset_sine",
+        }
+        schedule_valid = (
+            schedule_step >= -1
+            and schedule_step.is_integer()
+            and segment_duration >= 0
+            and segment_duration.is_integer()
+        )
+        segment_duration_ms = int(segment_duration)
+        period_valid = (
+            period == 0.0 if segment_duration_ms == 0 else period > 0.0
+        )
+
     if (
         elapsed_ms < 0 or not elapsed_ms.is_integer()
-        or schedule_step < 0 or not schedule_step.is_integer()
-        or period <= 0.0 or cooling_ratio <= 0.0
+        or not schedule_valid or not period_valid
+        or amplitude < 0.0 or cooling_ratio <= 0.0
         or not applied_pwm.is_integer() or not -255 <= applied_pwm <= 255
-        or fields[2] not in {"RUNNING", "PAUSED", "SHUTDOWN"}
-        or fields[3] not in valid_modes
+        or fields[2] not in valid_states or fields[3] not in valid_modes
     ):
         raise ValueError("DATA row contains an invalid state, mode, or range.")
+    if fields[3] == "raw_sine":
+        diagnostics_valid = (
+            diagnostic_ua == 0.0
+            and 0.0 < diagnostic_ub <= 255.0
+            and 0.0 < diagnostic_omega <= 2.0 * math.pi
+        )
+    elif fields[3] == "raw_offset_sine":
+        diagnostics_valid = (
+            diagnostic_ua > diagnostic_ub > 0.0
+            and diagnostic_ua + diagnostic_ub <= 255.0
+            and 0.0 < diagnostic_omega <= 2.0 * math.pi
+        )
+    else:
+        diagnostics_valid = (
+            diagnostic_ua == 0.0
+            and diagnostic_ub == 0.0
+            and diagnostic_omega == 0.0
+        )
+    if not diagnostics_valid:
+        raise ValueError("DATA row contains invalid diagnostic parameters.")
     return ArduinoTelemetry(
         elapsed_ms=int(elapsed_ms),
         operating_state=fields[2],
@@ -283,6 +429,10 @@ def parse_arduino_data_line(line: str) -> ArduinoTelemetry | None:
         raw_command_pwm=raw_command,
         cooling_ratio=cooling_ratio,
         applied_signed_pwm=int(applied_pwm),
+        segment_duration_ms=segment_duration_ms,
+        diagnostic_ua_pwm=diagnostic_ua,
+        diagnostic_ub_pwm=diagnostic_ub,
+        diagnostic_omega_rad_s=diagnostic_omega,
     )
 
 
@@ -314,6 +464,24 @@ def measured_temperature(state: ModelState, process_mode: str) -> float:
     raise ValueError("process_mode must be 'one_lump' or 'two_lump'")
 
 
+def validate_diagnostic_mode(config: ModelConfig, controller_mode: str) -> None:
+    if controller_mode not in {"raw_sine", "raw_offset_sine"}:
+        return
+    if not 0.0 < config.diagnostic_ub_pwm <= 255.0:
+        raise ValueError("Diagnostic Ub must be between 0 and 255 PWM.")
+    if not 0.0 < config.diagnostic_omega_rad_s <= MAX_DIAGNOSTIC_OMEGA_RAD_S:
+        raise ValueError("Diagnostic angular frequency must be between 0 and 2π rad/s.")
+    if controller_mode == "raw_sine" and config.diagnostic_ua_pwm != 0.0:
+        raise ValueError("Raw sine mode requires Ua = 0 PWM.")
+    if controller_mode == "raw_offset_sine" and (
+        config.diagnostic_ua_pwm <= config.diagnostic_ub_pwm
+        or config.diagnostic_ua_pwm + config.diagnostic_ub_pwm > 255.0
+    ):
+        raise ValueError(
+            "Offset sine mode requires Ua > Ub > 0 and Ua + Ub <= 255 PWM."
+        )
+
+
 def controller_command(
     state: ModelState,
     config: ModelConfig,
@@ -323,6 +491,7 @@ def controller_command(
 ) -> tuple[float, float, float, float, bool, float, float, float, float]:
     """Return error, P/I terms, applied command, saturation and schedule data."""
 
+    validate_diagnostic_mode(config, controller_mode)
     setpoint = scheduled_setpoint(config, state.time_s)
     target_temperature = (
         controller_target_temperature(config, controller_mode)
@@ -338,6 +507,18 @@ def controller_command(
         i_term = 0.0
     elif controller_mode == "feedforward":
         raw_command = feedforward
+        p_term = 0.0
+        i_term = 0.0
+    elif controller_mode in {"raw_sine", "raw_offset_sine"}:
+        if controller_mode == "raw_sine":
+            raw_command = config.diagnostic_ub_pwm * math.sin(
+                config.diagnostic_omega_rad_s * state.time_s
+            )
+        else:
+            raw_command = config.diagnostic_ua_pwm + (
+                config.diagnostic_ub_pwm
+                * math.sin(config.diagnostic_omega_rad_s * state.time_s)
+            )
         p_term = 0.0
         i_term = 0.0
     elif controller_mode in {"p", "pi"}:
@@ -679,6 +860,34 @@ def validate_config(config: ModelConfig) -> None:
         raise ValueError("Kp and Ki must be zero or positive.")
     if config.sinusoid_amplitude_c < 0.0:
         raise ValueError("Sinusoid amplitude must be zero or positive.")
+    if not 0.0 <= config.diagnostic_ua_pwm <= 255.0:
+        raise ValueError("Diagnostic Ua must be between 0 and 255 PWM.")
+    if not 0.0 <= config.diagnostic_ub_pwm <= 255.0:
+        raise ValueError("Diagnostic Ub must be between 0 and 255 PWM.")
+    if not 0.0 < config.diagnostic_omega_rad_s <= MAX_DIAGNOSTIC_OMEGA_RAD_S:
+        raise ValueError("Diagnostic angular frequency must be between 0 and 2π rad/s.")
+    setpoint_min_c = min(
+        MEASURED_COOLING_CURVE[0][0], MEASURED_HEATING_CURVE[0][0]
+    )
+    setpoint_max_c = max(
+        MEASURED_COOLING_CURVE[-1][0], MEASURED_HEATING_CURVE[-1][0]
+    )
+    lowest_setpoint_c = config.setpoint_c - config.sinusoid_amplitude_c
+    highest_setpoint_c = config.setpoint_c + config.sinusoid_amplitude_c
+    if (
+        (
+            lowest_setpoint_c < setpoint_min_c
+            and not math.isclose(lowest_setpoint_c, setpoint_min_c, abs_tol=1e-9)
+        )
+        or (
+            highest_setpoint_c > setpoint_max_c
+            and not math.isclose(highest_setpoint_c, setpoint_max_c, abs_tol=1e-9)
+        )
+    ):
+        raise ValueError(
+            "All setpoints must stay within the measured feedforward range "
+            f"({setpoint_min_c:g} to {setpoint_max_c:g} °C)."
+        )
 
     fastest_time = min(
         config.one_lump_capacitance_j_per_c / config.heat_loss_w_per_c,
@@ -759,7 +968,7 @@ class ModelingTECGui:
     FIELD_SPECS = (
         (r"T_{\mathrm{amb}}", "Ambient temperature", "ambient_c", "°C", -10.0, 60.0, 0.5),
         (r"T_0", "Initial temperature", "initial_c", "°C", -10.0, 60.0, 0.5),
-        (r"\bar{T}_{\mathrm{set}}", "Sinusoid center", "setpoint_c", "°C", -10.0, 60.0, 0.5),
+        (r"\bar{T}_{\mathrm{set}}", "Sinusoid center", "setpoint_c", "°C", 10.0, 46.9, 0.1),
         (r"A_{\mathrm{set}}", "Sinusoid amplitude", "sinusoid_amplitude_c", "°C", 0.0, 30.0, 0.5),
         (r"P_{\mathrm{set}}", "Sinusoid period", "sinusoid_period_s", "s", 1.0, 3600.0, 1.0),
         (r"\chi_c", "Measured cooling susceptibility", "measured_cooling_chi_c_per_pwm", "°C/PWM", 0.01, 0.50, 0.005),
@@ -836,6 +1045,21 @@ class ModelingTECGui:
         self.arduino_integral_error_c_s = 0.0
         self.arduino_last_time_s: float | None = None
         self.arduino_schedule_step = 0
+        self.arduino_schedule_steps: list[ArduinoScheduleStep] = []
+        self.arduino_schedule_uploaded = False
+        self.arduino_schedule_upload_pending = False
+        self.arduino_schedule_pending_steps: tuple[
+            ArduinoScheduleStep, ...
+        ] | None = None
+        self.diagnostic_ua_pwm = tk.DoubleVar(
+            value=self.defaults.diagnostic_ua_pwm
+        )
+        self.diagnostic_ub_pwm = tk.DoubleVar(
+            value=self.defaults.diagnostic_ub_pwm
+        )
+        self.diagnostic_omega_rad_s = tk.DoubleVar(
+            value=self.defaults.diagnostic_omega_rad_s
+        )
         self.rod_temperatures: list[list[float]] = [
             [math.nan] for _ in range(5)
         ]
@@ -859,6 +1083,12 @@ class ModelingTECGui:
         self._refresh_serial_ports()
         self._reset_experiment()
         for variable in self.entries.values():
+            variable.trace_add("write", self._on_parameter_edit)
+        for variable in (
+            self.diagnostic_ua_pwm,
+            self.diagnostic_ub_pwm,
+            self.diagnostic_omega_rad_s,
+        ):
             variable.trace_add("write", self._on_parameter_edit)
         self.anti_windup.trace_add("write", self._on_parameter_edit)
         self._schedule_next_tick()
@@ -917,7 +1147,10 @@ class ModelingTECGui:
         controller_box = ttk.Combobox(
             controls,
             textvariable=self.controller_mode,
-            values=("open_loop", "feedforward", "p", "pi"),
+            values=(
+                "open_loop", "feedforward", "p", "pi",
+                "raw_sine", "raw_offset_sine",
+            ),
             state="readonly",
             width=15,
         )
@@ -967,10 +1200,31 @@ class ModelingTECGui:
             serial_controls, text="Connect", command=self._toggle_arduino_connection
         )
         self.serial_connect_button.pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            serial_controls,
+            text="Build schedule…",
+            command=self._open_schedule_builder,
+        ).pack(side=tk.RIGHT, padx=2)
+        diagnostic_controls = ttk.Frame(controls)
+        diagnostic_controls.grid(
+            row=row + 1, column=0, columnspan=3, sticky="ew", pady=(1, 3)
+        )
+        for label, variable in (
+            ("Ua (PWM)", self.diagnostic_ua_pwm),
+            ("Ub (PWM)", self.diagnostic_ub_pwm),
+            ("ω (rad/s)", self.diagnostic_omega_rad_s),
+        ):
+            ttk.Label(diagnostic_controls, text=label).pack(side=tk.LEFT)
+            entry = ttk.Entry(
+                diagnostic_controls, textvariable=variable, width=8
+            )
+            entry.pack(side=tk.LEFT, padx=(2, 8))
+            entry.bind("<Return>", self._apply_parameter_edit)
+            entry.bind("<KP_Enter>", self._apply_parameter_edit)
         ttk.Label(
             controls, textvariable=self.arduino_status, anchor="w"
-        ).grid(row=row + 1, column=0, columnspan=3, sticky="ew")
-        row += 2
+        ).grid(row=row + 2, column=0, columnspan=3, sticky="ew")
+        row += 3
 
         for symbol, label, attribute, units, low, high, resolution in self.FIELD_SPECS:
             variable = tk.DoubleVar(value=getattr(self.defaults, attribute))
@@ -1190,6 +1444,11 @@ class ModelingTECGui:
             for _symbol, _label, attribute, _units, _low, _high, _resolution
             in self.FIELD_SPECS
         }
+        values["diagnostic_ua_pwm"] = float(self.diagnostic_ua_pwm.get())
+        values["diagnostic_ub_pwm"] = float(self.diagnostic_ub_pwm.get())
+        values["diagnostic_omega_rad_s"] = float(
+            self.diagnostic_omega_rad_s.get()
+        )
         values["anti_windup"] = self.anti_windup.get()
         config = replace(self.defaults, **values)
         if self.parameter_source.get() == "measured":
@@ -1209,6 +1468,7 @@ class ModelingTECGui:
             )
             self._show_derived_constants(config)
         validate_config(config)
+        validate_diagnostic_mode(config, self.controller_mode.get())
         return config
 
     def _show_derived_constants(self, config: ModelConfig) -> None:
@@ -1290,7 +1550,14 @@ class ModelingTECGui:
     def _change_controller(self, _event=None) -> None:
         self.state.integral_error_c_s = 0.0
         self.arduino_integral_error_c_s = 0.0
-        self.latest = self._current_result()
+        try:
+            self.config = self._read_config()
+            self.latest = self._current_result()
+        except ValueError as error:
+            messagebox.showerror("Check the diagnostic parameters", str(error))
+            self.controller_mode.set("pi")
+            self.config = self._read_config()
+            self.latest = self._current_result()
         self._draw()
 
     def _change_run_mode(self, _event=None) -> None:
@@ -1301,6 +1568,228 @@ class ModelingTECGui:
         self.arduino_integral_error_c_s = 0.0
         self.arduino_last_time_s = None
         self._reset_experiment()
+
+    def _open_schedule_builder(self) -> None:
+        window = tk.Toplevel(self.root)
+        window.title("Build Arduino setpoint schedule")
+        window.transient(self.root)
+        window.grab_set()
+        window.columnconfigure(0, weight=1)
+
+        ttk.Label(
+            window,
+            text=(
+                f"Create up to {MAX_SCHEDULE_STEPS} steps. Each setpoint range "
+                "must stay between 10.0 and 46.9 °C."
+            ),
+            wraplength=560,
+        ).grid(row=0, column=0, columnspan=5, sticky="w", padx=10, pady=8)
+
+        columns = ("duration", "mean", "amplitude", "period")
+        tree = ttk.Treeview(window, columns=columns, show="headings", height=8)
+        for column, heading, width in (
+            ("duration", "Duration (s)", 100),
+            ("mean", "Mean setpoint (°C)", 130),
+            ("amplitude", "Amplitude (°C)", 120),
+            ("period", "Period (s)", 100),
+        ):
+            tree.heading(column, text=heading)
+            tree.column(column, width=width, anchor="center")
+        tree.grid(row=1, column=0, columnspan=5, sticky="nsew", padx=10)
+        window.rowconfigure(1, weight=1)
+
+        duration_var = tk.StringVar(value="60")
+        mean_var = tk.StringVar(value="30")
+        amplitude_var = tk.StringVar(value="0")
+        period_var = tk.StringVar(value="120")
+        form = ttk.Frame(window)
+        form.grid(row=2, column=0, columnspan=5, sticky="ew", padx=10, pady=8)
+        for index, (label, variable, width) in enumerate(
+            (
+                ("Duration (s)", duration_var, 8),
+                ("Mean (°C)", mean_var, 8),
+                ("Amplitude (°C)", amplitude_var, 8),
+                ("Period (s)", period_var, 8),
+            )
+        ):
+            ttk.Label(form, text=label).grid(row=0, column=index * 2, padx=2)
+            ttk.Entry(form, textvariable=variable, width=width).grid(
+                row=0, column=index * 2 + 1, padx=2
+            )
+
+        def refresh_tree() -> None:
+            tree.delete(*tree.get_children())
+            for index, step in enumerate(self.arduino_schedule_steps):
+                tree.insert(
+                    "",
+                    tk.END,
+                    iid=str(index),
+                    values=(
+                        step.duration_s,
+                        f"{step.mean_c:g}",
+                        f"{step.amplitude_c:g}",
+                        f"{step.period_s:g}",
+                    ),
+                )
+
+        def select_step(_event=None) -> None:
+            selected = tree.selection()
+            if not selected:
+                return
+            step = self.arduino_schedule_steps[int(selected[0])]
+            duration_var.set(str(step.duration_s))
+            mean_var.set(str(step.mean_c))
+            amplitude_var.set(str(step.amplitude_c))
+            period_var.set(str(step.period_s))
+
+        def read_step() -> ArduinoScheduleStep:
+            try:
+                duration_s = int(duration_var.get())
+                mean_c = float(mean_var.get())
+                amplitude_c = float(amplitude_var.get())
+                period_s = float(period_var.get())
+            except ValueError as error:
+                raise ValueError("Enter numeric values for every schedule field.") from error
+            if not all(
+                math.isfinite(value)
+                for value in (mean_c, amplitude_c, period_s)
+            ):
+                raise ValueError("Schedule values must be finite.")
+            if not 1 <= duration_s <= MAX_SCHEDULE_DURATION_S:
+                raise ValueError(
+                    f"Duration must be between 1 and {MAX_SCHEDULE_DURATION_S} seconds."
+                )
+            if amplitude_c < 0.0 or amplitude_c > 30.0:
+                raise ValueError("Amplitude must be between 0 and 30 °C.")
+            if period_s < 0.1 or period_s > MAX_SCHEDULE_DURATION_S:
+                raise ValueError(
+                    "Period must be between 0.1 and 86400 seconds."
+                )
+            lowest_c = mean_c - amplitude_c
+            highest_c = mean_c + amplitude_c
+            if (
+                (
+                    lowest_c < 10.0
+                    and not math.isclose(lowest_c, 10.0, abs_tol=1e-9)
+                )
+                or (
+                    highest_c > 46.9
+                    and not math.isclose(highest_c, 46.9, abs_tol=1e-9)
+                )
+            ):
+                raise ValueError(
+                    "Every setpoint in a step must stay between 10.0 and 46.9 °C."
+                )
+            return ArduinoScheduleStep(
+                duration_s, mean_c, amplitude_c, period_s
+            )
+
+        def add_step() -> None:
+            try:
+                step = read_step()
+            except ValueError as error:
+                messagebox.showerror("Invalid schedule step", str(error), parent=window)
+                return
+            if len(self.arduino_schedule_steps) >= MAX_SCHEDULE_STEPS:
+                messagebox.showerror(
+                    "Schedule is full",
+                    f"The Arduino supports at most {MAX_SCHEDULE_STEPS} steps.",
+                    parent=window,
+                )
+                return
+            self.arduino_schedule_steps.append(step)
+            self.arduino_schedule_uploaded = False
+            self.arduino_schedule_upload_pending = False
+            self.arduino_schedule_pending_steps = None
+            refresh_tree()
+
+        def update_step() -> None:
+            selected = tree.selection()
+            if not selected:
+                messagebox.showerror(
+                    "Select a schedule step",
+                    "Select a step before updating it.",
+                    parent=window,
+                )
+                return
+            try:
+                step = read_step()
+            except ValueError as error:
+                messagebox.showerror("Invalid schedule step", str(error), parent=window)
+                return
+            self.arduino_schedule_steps[int(selected[0])] = step
+            self.arduino_schedule_uploaded = False
+            self.arduino_schedule_upload_pending = False
+            self.arduino_schedule_pending_steps = None
+            refresh_tree()
+
+        def remove_step() -> None:
+            selected = tree.selection()
+            if not selected:
+                messagebox.showerror(
+                    "Select a schedule step",
+                    "Select a step before removing it.",
+                    parent=window,
+                )
+                return
+            del self.arduino_schedule_steps[int(selected[0])]
+            self.arduino_schedule_uploaded = False
+            self.arduino_schedule_upload_pending = False
+            self.arduino_schedule_pending_steps = None
+            refresh_tree()
+
+        def upload_schedule() -> None:
+            if self.arduino_serial is None:
+                messagebox.showerror(
+                    "Connect to the Arduino",
+                    "Connect to the Arduino before uploading a schedule.",
+                    parent=window,
+                )
+                return
+            if not self.arduino_schedule_steps:
+                messagebox.showerror(
+                    "Empty schedule",
+                    "Add at least one schedule step before uploading.",
+                    parent=window,
+                )
+                return
+            if self.running:
+                self._stop_running()
+            try:
+                command = serialize_arduino_schedule(
+                    self.arduino_schedule_steps
+                )
+            except ValueError as error:
+                messagebox.showerror("Invalid schedule", str(error), parent=window)
+                return
+            try:
+                self.arduino_serial.write(
+                    (command + "\n").encode("ascii")
+                )
+            except (serial.SerialException, OSError) as error:
+                self._handle_arduino_error(error)
+                return
+            self.arduino_schedule_uploaded = False
+            self.arduino_schedule_upload_pending = True
+            self.arduino_schedule_pending_steps = tuple(
+                self.arduino_schedule_steps
+            )
+            self.arduino_status.set("Schedule sent; waiting for Arduino acknowledgement")
+
+        tree.bind("<<TreeviewSelect>>", select_step)
+        actions = ttk.Frame(window)
+        actions.grid(row=3, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 10))
+        ttk.Button(actions, text="Add step", command=add_step).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            actions, text="Update selected", command=update_step
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            actions, text="Remove selected", command=remove_step
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            actions, text="Upload to Arduino", command=upload_schedule
+        ).pack(side=tk.RIGHT, padx=2)
+        refresh_tree()
 
     def _refresh_serial_ports(self) -> None:
         ports = [port.device for port in list_ports.comports()]
@@ -1329,7 +1818,13 @@ class ModelingTECGui:
             self.arduino_rx_buffer.clear()
             self.arduino_integral_error_c_s = 0.0
             self.arduino_last_time_s = None
+            self.arduino_schedule_uploaded = False
+            self.arduino_schedule_upload_pending = False
+            self.arduino_schedule_pending_steps = None
             self.arduino_serial.write(b"SET PWM 0 DIR HEAT\n")
+            self.arduino_serial.write(
+                b"ACTUATOR,PAUSED,pi,0,0,1.0,0,0,0,0\n"
+            )
         except (serial.SerialException, OSError) as error:
             if self.arduino_serial is not None:
                 self.arduino_serial.close()
@@ -1349,9 +1844,15 @@ class ModelingTECGui:
         self.run_button_text.set("Resume")
         connection = self.arduino_serial
         self.arduino_serial = None
+        self.arduino_schedule_uploaded = False
+        self.arduino_schedule_upload_pending = False
+        self.arduino_schedule_pending_steps = None
         disconnect_error: Exception | None = None
         if connection is not None:
             try:
+                connection.write(
+                    b"ACTUATOR,PAUSED,pi,0,0,1.0,0,0,0,0\n"
+                )
                 connection.write(b"SET PWM 0 DIR HEAT\n")
             except (serial.SerialException, OSError) as error:
                 disconnect_error = error
@@ -1375,6 +1876,9 @@ class ModelingTECGui:
         self.run_button_text.set("Resume")
         if self.arduino_serial is not None:
             try:
+                self.arduino_serial.write(
+                    b"ACTUATOR,PAUSED,pi,0,0,1.0,0,0,0,0\n"
+                )
                 self.arduino_serial.write(b"SET PWM 0 DIR HEAT\n")
             except (serial.SerialException, OSError) as error:
                 self._handle_arduino_error(error)
@@ -1440,6 +1944,20 @@ class ModelingTECGui:
                     "Connect to the Arduino before starting hardware control.",
                 )
                 return
+            if (
+                self.run_mode.get() == "Arduino hardware"
+                and self.controller_mode.get()
+                not in {"raw_sine", "raw_offset_sine"}
+                and not self.arduino_schedule_uploaded
+            ):
+                messagebox.showerror(
+                    "Upload a schedule first",
+                    (
+                        "Build and upload a schedule, then wait for the Arduino "
+                        "acknowledgement before starting hardware control."
+                    ),
+                )
+                return
             self.running = True
             self.run_button_text.set("Pause")
         self._draw()
@@ -1479,6 +1997,9 @@ class ModelingTECGui:
                 raw_line, _, remainder = self.arduino_rx_buffer.partition(b"\n")
                 self.arduino_rx_buffer = bytearray(remainder)
                 line = raw_line.decode("ascii", errors="replace").strip()
+                if line.startswith("SCHEDULE_ACK,"):
+                    self._handle_schedule_ack(line)
+                    continue
                 try:
                     telemetry = parse_arduino_data_line(line)
                 except ValueError as error:
@@ -1491,6 +2012,44 @@ class ModelingTECGui:
         except (serial.SerialException, OSError) as error:
             self._handle_arduino_error(error)
 
+    def _handle_schedule_ack(self, line: str) -> None:
+        fields = line.split(",")
+        self.arduino_schedule_upload_pending = False
+        pending_steps = self.arduino_schedule_pending_steps
+        self.arduino_schedule_pending_steps = None
+        if len(fields) == 3 and fields[1] == "OK":
+            try:
+                uploaded_count = int(fields[2])
+            except ValueError:
+                self.arduino_schedule_uploaded = False
+                self.arduino_status.set(
+                    f"Malformed Arduino schedule acknowledgement: {line}"
+                )
+                return
+            if (
+                pending_steps is None
+                or pending_steps != tuple(self.arduino_schedule_steps)
+                or uploaded_count != len(pending_steps)
+            ):
+                self.arduino_schedule_uploaded = False
+                self.arduino_status.set(
+                    "Arduino acknowledged a schedule that no longer matches "
+                    "the editor; upload the current schedule again."
+                )
+                return
+            self.arduino_schedule_uploaded = True
+            self.arduino_status.set(
+                f"Arduino accepted {uploaded_count} schedule step(s)"
+            )
+        elif len(fields) == 3 and fields[1] == "ERROR":
+            self.arduino_schedule_uploaded = False
+            self.arduino_status.set(f"Arduino rejected schedule: {fields[2]}")
+        else:
+            self.arduino_schedule_uploaded = False
+            self.arduino_status.set(
+                f"Malformed Arduino schedule acknowledgement: {line}"
+            )
+
     def _handle_arduino_error(self, error: Exception) -> None:
         self.running = False
         self.run_button_text.set("Resume")
@@ -1501,6 +2060,9 @@ class ModelingTECGui:
     def _handle_arduino_telemetry(self, telemetry: ArduinoTelemetry) -> None:
         if self.run_mode.get() != "Arduino hardware":
             return
+        if telemetry.operating_state == "COMPLETE":
+            self.running = False
+            self.run_button_text.set("Resume")
         time_s = telemetry.elapsed_ms / 1000.0
         if self.arduino_last_time_s is not None:
             elapsed_s = time_s - self.arduino_last_time_s
@@ -1518,6 +2080,12 @@ class ModelingTECGui:
         self.state.integral_error_c_s = self.arduino_integral_error_c_s
 
         hardware_config = replace(self.config, dt_s=elapsed_s)
+        if telemetry.segment_duration_ms > 0:
+            hardware_config = replace(
+                hardware_config,
+                setpoint_c=telemetry.setpoint_c,
+                sinusoid_amplitude_c=0.0,
+            )
         (
             error, p_term, i_term, command, saturated, feedforward,
             raw_command, cooling_ratio, setpoint
@@ -1540,13 +2108,26 @@ class ModelingTECGui:
         pwm = int(round(command)) if operating_state == "RUNNING" else 0
         schedule_step = self.arduino_schedule_step
         self.arduino_schedule_step += 1
+        diagnostic_ua = (
+            self.config.diagnostic_ua_pwm
+            if self.controller_mode.get() == "raw_offset_sine"
+            else 0.0
+        )
+        diagnostic_ub = (
+            self.config.diagnostic_ub_pwm
+            if self.controller_mode.get() in {"raw_sine", "raw_offset_sine"}
+            else 0.0
+        )
+        diagnostic_omega = (
+            self.config.diagnostic_omega_rad_s
+            if self.controller_mode.get() in {"raw_sine", "raw_offset_sine"}
+            else 0.0
+        )
         command_line = (
-            f"CTRL,{operating_state},{self.controller_mode.get()},"
-            f"{schedule_step},{self.config.setpoint_c:.4f},"
-            f"{self.config.sinusoid_amplitude_c:.4f},"
-            f"{self.config.sinusoid_period_s:.4f},{setpoint:.4f},"
+            f"ACTUATOR,{operating_state},{self.controller_mode.get()},"
             f"{feedforward:.4f},{raw_command:.4f},{cooling_ratio:.4f},"
-            f"{pwm}\n"
+            f"{pwm},{diagnostic_ua:.4f},{diagnostic_ub:.4f},"
+            f"{diagnostic_omega:.6f}\n"
         )
         try:
             if self.arduino_serial is not None:
@@ -1813,6 +2394,18 @@ class ModelingTECGui:
                 rf"$T_{{ss,h}}={MEASURED_HEATING_INTERCEPT_C:.2f}"
                 rf"+{MEASURED_HEATING_SLOPE_C_PER_PWM:.4f}u,\quad u\geq0$",
                 rf"$u_{{ff}}={feedforward_pwm:.3g}\,\mathrm{{PWM}}$",
+            )
+        elif controller in {"raw_sine", "raw_offset_sine"}:
+            thermal_input = r"P_u(u)u_d(t)"
+            controller_lines = (
+                (
+                    r"$u_d(t)=U_b\sin(\omega t)$"
+                    if controller == "raw_sine"
+                    else r"$u_d(t)=U_a+U_b\sin(\omega t)$"
+                ),
+                rf"$U_a={self.config.diagnostic_ua_pwm:.3g},\quad"
+                rf"U_b={self.config.diagnostic_ub_pwm:.3g}\,\mathrm{{PWM}}$",
+                rf"$\omega={self.config.diagnostic_omega_rad_s:.3g}\,\mathrm{{rad/s}}$",
             )
         elif controller == "p":
             thermal_input = r"P_u(u)K_p e"

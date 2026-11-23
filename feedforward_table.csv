@@ -1,0 +1,11 @@
+direction,actual_pwm,steady_temperature_C
+cooling,90,10.0
+cooling,67,12.9
+cooling,45,16.0
+cooling,22,18.8
+cooling,0,20.2
+heating,0,22.3
+heating,10,28.6
+heating,20,34.9
+heating,30,41.2
+heating,40,46.9
