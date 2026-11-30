@@ -9,7 +9,6 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QGridLayout, QLabel, QSlider, QSpinBox,
                                QRadioButton, QButtonGroup, QGroupBox, QCheckBox,
                                QDoubleSpinBox, QTabWidget)
-                               QDoubleSpinBox, QTabWidget)
 from PySide6.QtCore import Qt, QTimer
 import pyqtgraph as pg
 

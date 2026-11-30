@@ -1,0 +1,4 @@
+period_s,meas_mean_minus_room_C,meas_amp_C,meas_lag_deg,meas_resid_peak_C,sim_r2_chi0.46_mean_C,sim_r2_chi0.46_amp_C,sim_lag_deg
+100,11.07,6.67,79.0,2.39,5.857,5.386,78.73
+200,12.0,11.74,65.0,2.01,5.857,10.204,68.293
+300,11.89,15.57,56.4,2.46,5.857,14.145,59.162

@@ -1,1 +1,4 @@
-Module5
+__pycache__/
+*.pyc
+_to_remove/
+.vscode/

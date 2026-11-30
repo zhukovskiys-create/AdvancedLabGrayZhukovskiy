@@ -2001,7 +2001,9 @@ class ModelingTECGui:
             log = getattr(self, "_telemetry_log", None)
             if log is None:
                 name = time.strftime("arduino_telemetry_%Y%m%d_%H%M%S.csv")
-                path = Path(__file__).resolve().parent / name
+                log_dir = Path(__file__).resolve().parent / "data"
+                log_dir.mkdir(exist_ok=True)
+                path = log_dir / name
                 log = open(path, "w", encoding="utf-8", newline="")
                 self._telemetry_log = log
                 self.arduino_status.set(f"Logging telemetry to {path.name}")
@@ -2689,7 +2691,7 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("python/module_08_tec_demo.png"),
+        default=Path(__file__).resolve().parent / "results" / "module_08_tec_demo.png",
         help="output path used with --demo",
     )
     parser.add_argument(
