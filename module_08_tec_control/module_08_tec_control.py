@@ -297,9 +297,9 @@ def serialize_arduino_schedule(
         fields.extend(
             (
                 str(step.duration_s * 1000),
-                f"{step.mean_c:.4f}",
-                f"{step.amplitude_c:.4f}",
-                f"{step.period_s:.4f}",
+                f"{step.mean_c:.6g}",
+                f"{step.amplitude_c:.6g}",
+                f"{step.period_s:.6g}",
             )
         )
     return ",".join(fields)

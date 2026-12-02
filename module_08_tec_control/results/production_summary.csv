@@ -1,0 +1,2 @@
+period_s,settled_cycles,retained_sensors,decay_rate_per_cm,phase_gradient_rad_per_cm,farthest_phase_lag_rad,farthest_over_T1_amplitude
+200,0,"T1,T2,T3,T4,T5",0.1352,0.1203,2.256,0.078
